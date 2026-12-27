@@ -453,36 +453,59 @@ def mine_segment_candidates(
     amount_col: str | None,
     loss_col: str | None,
     excluded_cols: set[str],
-    max_candidates: int = 50,
+    max_candidates: int = 300,
 ) -> dict[str, Any]:
-    y = pd.to_numeric(df[target], errors="coerce").fillna(0)
-    total_txns = max(len(df), 1)
+    """Mine 1/2/3-feature segment rules across ALL segmentable columns.
+
+    Fixes vs v2: (1) no longer limited to the first 6 columns in file order,
+    (2) numeric columns get quantile-bucket versions so amount/velocity/etc.
+    can form segments, (3) candidates are kept by a balanced score
+    (loss x lift, penalising giant segments) instead of raw dollars, so a
+    65%-of-data segment cannot crowd out every tighter cohort.
+    """
+    work = df.copy()
+    y = pd.to_numeric(work[target], errors="coerce").fillna(0)
+    total_txns = max(len(work), 1)
     total_fraud_cnt = float((y > 0).sum())
     base_count_rate = total_fraud_cnt / total_txns
 
-    if amount_col and amount_col in df.columns:
-        amt = pd.to_numeric(df[amount_col], errors="coerce").fillna(0.0)
+    if amount_col and amount_col in work.columns:
+        amt = pd.to_numeric(work[amount_col], errors="coerce").fillna(0.0)
     else:
-        amt = pd.Series(1.0, index=df.index)
+        amt = pd.Series(1.0, index=work.index)
     total_amount = max(float(amt.sum()), 1e-9)
 
-    if loss_col and loss_col in df.columns:
-        loss = pd.to_numeric(df[loss_col], errors="coerce").fillna(0.0)
+    if loss_col and loss_col in work.columns:
+        loss = pd.to_numeric(work[loss_col], errors="coerce").fillna(0.0)
         loss_source = loss_col
     else:
-        loss = pd.Series(np.where(y > 0, amt, 0.0), index=df.index)
+        loss = pd.Series(np.where(y > 0, amt, 0.0), index=work.index)
         loss_source = f"{target}*amount_proxy"
-
     total_loss = max(float(loss.sum()), 1e-9)
     base_dollar_rate = float(loss[y > 0].sum()) / total_amount
 
-    cat_cols = [
-        c for c in df.columns
-        if c not in excluded_cols
-        and c != target
-        and c != loss_col
-        and (df[c].dtype == object or str(df[c].dtype) == "category" or df[c].nunique(dropna=True) <= 12)
-    ][:6]
+    skip_tokens = ("_id", "timestamp", "date", "ip_address", "merchant_name", "fraud_type", "chargeback", "balance", "old_", "new_")
+    cat_cols: list[str] = []
+    for c in work.columns:
+        if c in excluded_cols or c == target or c == loss_col:
+            continue
+        if any(tok in c.lower() for tok in skip_tokens):
+            continue
+        nun = work[c].nunique(dropna=True)
+        if 2 <= nun <= 30:
+            cat_cols.append(c)
+        elif pd.api.types.is_numeric_dtype(work[c]) and nun > 30:
+            # Bucket numerics (amount, velocity, distance, ...) into quartiles
+            try:
+                bname = f"{c}_bucket"
+                work[bname] = pd.qcut(
+                    pd.to_numeric(work[c], errors="coerce").rank(method="first"),
+                    q=4, labels=["Q1_low", "Q2", "Q3", "Q4_high"],
+                ).astype(str)
+                cat_cols.append(bname)
+            except Exception:
+                pass
+    cat_cols = cat_cols[:18]
 
     candidates: list[dict[str, Any]] = []
     seen_rules: set[str] = set()
@@ -490,49 +513,67 @@ def mine_segment_candidates(
     def _eval_mask(mask: pd.Series, rule_str: str, features_used: list[str]) -> None:
         if rule_str in seen_rules:
             return
-        idx = df.index[mask]
+        idx = work.index[mask]
         cnt = int(len(idx))
-        if cnt < 5:
+        if cnt < 10 or cnt > 0.85 * total_txns:
+            return
+        fraud_cnt = int((y.loc[idx] > 0).sum())
+        if fraud_cnt < 1:
             return
         seen_rules.add(rule_str)
-        fraud_cnt = int((y.loc[idx] > 0).sum())
         count_rate = fraud_cnt / cnt
         seg_loss = float(loss.loc[idx].sum())
         seg_amt = max(float(amt.loc[idx].sum()), 1e-9)
-        dollar_rate = seg_loss / seg_amt
-        loss_share = seg_loss / total_loss
         lift = count_rate / max(base_count_rate, 1e-6)
+        txn_share = cnt / total_txns
+        # Balanced score: dollars matter, lift matters, giant segments are penalised
+        score = seg_loss * (min(lift, 12.0) ** 0.5) / (1.0 + 2.0 * txn_share)
         candidates.append({
             "rule": rule_str,
             "features": features_used,
             "txn_count": cnt,
+            "txn_share": txn_share,
             "fraud_count": fraud_cnt,
             "count_rate": count_rate,
-            "dollar_rate": dollar_rate,
+            "dollar_rate": seg_loss / seg_amt,
             "fraud_loss": seg_loss,
-            "loss_share": loss_share,
+            "loss_share": seg_loss / total_loss,
             "lift": lift,
+            "score": score,
             "_row_indices": set(int(i) for i in idx),
+            "_fraud_indices": set(int(i) for i in idx if y.loc[i] > 0),
         })
 
+    series = {c: work[c].fillna("_NA_").astype(str) for c in cat_cols}
     for c in cat_cols:
-        vals = df[c].fillna("_NA_").astype(str)
-        if vals.nunique() > 25:
+        if series[c].nunique() > 30:
             continue
-        for v in vals.unique():
-            _eval_mask(vals == v, f"{c} == '{v}'", [c])
+        for v in series[c].unique():
+            _eval_mask(series[c] == v, f"{c} == '{v}'", [c])
 
     for i in range(len(cat_cols)):
         for j in range(i + 1, len(cat_cols)):
             c1, c2 = cat_cols[i], cat_cols[j]
-            s1, s2 = df[c1].fillna("_NA_").astype(str), df[c2].fillna("_NA_").astype(str)
-            if s1.nunique() > 10 or s2.nunique() > 10:
+            if series[c1].nunique() > 16 or series[c2].nunique() > 16:
                 continue
-            pairs = pd.DataFrame({"s1": s1, "s2": s2}).value_counts().head(14).index
+            pairs = pd.DataFrame({"s1": series[c1], "s2": series[c2]}).value_counts().head(20).index
             for v1, v2 in pairs:
-                _eval_mask((s1 == v1) & (s2 == v2), f"{c1} == '{v1}' AND {c2} == '{v2}'", [c1, c2])
+                _eval_mask((series[c1] == v1) & (series[c2] == v2),
+                           f"{c1} == '{v1}' AND {c2} == '{v2}'", [c1, c2])
 
-    candidates.sort(key=lambda d: (d["fraud_loss"], d["count_rate"]), reverse=True)
+    # 3-feature rules: extend the strongest 2-feature candidates by one more condition
+    top_pairs = sorted([c for c in candidates if len(c["features"]) == 2],
+                       key=lambda d: d["score"], reverse=True)[:25]
+    for cand in top_pairs:
+        base_mask = work.index.isin(cand["_row_indices"])
+        for c3 in cat_cols:
+            if c3 in cand["features"] or series[c3].nunique() > 16:
+                continue
+            for v3 in series[c3].unique():
+                _eval_mask(pd.Series(base_mask, index=work.index) & (series[c3] == v3),
+                           f"{cand['rule']} AND {c3} == '{v3}'", cand["features"] + [c3])
+
+    candidates.sort(key=lambda d: d["score"], reverse=True)
     return {
         "candidates": candidates[:max_candidates],
         "base_stats": {
@@ -556,11 +597,15 @@ def select_executive_segments(
     ranking_mode: str,
     top_k: int = 5,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Floors -> ranking -> containment-aware greedy de-duplication."""
-    approved: list[dict[str, Any]] = []
+    """Floors -> balanced ranking -> greedy dedup, in relaxing passes.
+
+    Pass 1 is strict (lift>=1.8, segment <=40% of txns, overlap gate as set).
+    Later passes relax lift/size/overlap so the executive surface fills to
+    top_k cards instead of collapsing to one giant segment. A segment that
+    is most of the dataset is never a theme, however many dollars it holds.
+    """
     rejected: list[dict[str, Any]] = []
     pool: list[dict[str, Any]] = []
-
     for c in candidates:
         reasons: list[str] = []
         if c["rule"] in banned_rules:
@@ -572,40 +617,54 @@ def select_executive_segments(
         if c["count_rate"] < min_fraud_rate:
             reasons.append(f"rate<{min_fraud_rate:.1%}")
         if reasons:
-            rejected.append({**{k: v for k, v in c.items() if k != "_row_indices"}, "reject_reason": ", ".join(reasons)})
+            rejected.append({**{k: v for k, v in c.items() if not k.startswith("_")},
+                             "reject_reason": ", ".join(reasons)})
         else:
             pool.append(c)
-
     if not pool and candidates:
-        pool = [c for c in candidates if c["rule"] not in banned_rules and c["txn_count"] >= 5][:15]
+        pool = [c for c in candidates if c["rule"] not in banned_rules and c["txn_count"] >= 10]
 
     if ranking_mode == "rate_fallback":
-        pool.sort(key=lambda d: (d["count_rate"], d["lift"], d["fraud_loss"]), reverse=True)
-    else:
-        pool.sort(key=lambda d: (d["fraud_loss"], d["loss_share"], d["count_rate"]), reverse=True)
+        pool.sort(key=lambda d: (d["lift"], d["fraud_loss"]), reverse=True)
+    else:  # dollar_first, but balanced: dollars weighted by lift, size-penalised
+        pool.sort(key=lambda d: d.get("score", d["fraud_loss"]), reverse=True)
 
+    approved: list[dict[str, Any]] = []
     selected_sets: list[set[int]] = []
-    for c in pool:
-        idx_set = c.get("_row_indices", set())
-        overlap = 0.0
-        if idx_set and selected_sets:
-            overlap = max(
-                len(idx_set & s) / max(min(len(idx_set), len(s)), 1)
-                for s in selected_sets
-            )
-        if overlap > max_overlap:
-            rejected.append({
-                **{k: v for k, v in c.items() if k != "_row_indices"},
-                "reject_reason": f"overlap>{max_overlap:.0%} ({overlap:.0%})",
-            })
-            continue
-        selected_sets.append(idx_set)
-        clean_card = {k: v for k, v in c.items() if k != "_row_indices"}
-        clean_card["overlap_max"] = round(overlap, 3)
-        approved.append(clean_card)
+    selected_rules: set[str] = set()
+    passes = [
+        {"min_lift": 1.8, "max_share": 0.40, "overlap": min(max_overlap, 0.35)},
+        {"min_lift": 1.3, "max_share": 0.55, "overlap": 0.55},
+        {"min_lift": 1.0, "max_share": 0.70, "overlap": 0.75},
+    ]
+    for p in passes:
+        for c in pool:
+            if len(approved) >= top_k:
+                break
+            if c["rule"] in selected_rules:
+                continue
+            if c.get("lift", 0) < p["min_lift"] or c.get("txn_share", 0) > p["max_share"]:
+                continue
+            # Dedup on shared FRAUD rows: two themes explaining the same
+            # fraud cases are one story, however different their volumes.
+            idx_set = c.get("_fraud_indices") or c.get("_row_indices", set())
+            overlap = 0.0
+            if idx_set and selected_sets:
+                overlap = max(len(idx_set & s) / max(len(idx_set | s), 1) for s in selected_sets)
+            if overlap > p["overlap"]:
+                continue
+            selected_sets.append(idx_set)
+            selected_rules.add(c["rule"])
+            clean = {k: v for k, v in c.items() if not k.startswith("_")}
+            clean["overlap_max"] = round(overlap, 3)
+            approved.append(clean)
         if len(approved) >= top_k:
             break
 
+    for c in pool:
+        if c["rule"] not in selected_rules:
+            rejected.append({**{k: v for k, v in c.items() if not k.startswith("_")},
+                             "reject_reason": "not_selected_dedup_or_rank"})
     return approved, rejected
 
 
@@ -1270,7 +1329,16 @@ def format_flow_chain(events: list[dict[str, Any]]) -> str:
 
 def _rule_pills_html(rule: str) -> str:
     parts = [p.strip() for p in re.split(r"\s+AND\s+", rule) if p.strip()]
-    return "".join(f'<span class="seg-pill">{html.escape(p)}</span>' for p in parts)
+    pretty = []
+    for part in parts:
+        m = re.match(r"(.+?) == '(.+)'$", part)
+        if m:
+            field = m.group(1).replace("_bucket", "").replace("_", " ").title()
+            value = m.group(2).replace("_", " ")
+            pretty.append(f"{field}: {value}")
+        else:
+            pretty.append(part)
+    return "".join(f'<span class="seg-pill">{html.escape(p)}</span>' for p in pretty)
 
 
 st.set_page_config(page_title="Fraud Segment Intelligence v2", layout="wide")
@@ -1279,14 +1347,15 @@ st.markdown(
     <style>
       .seg-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
         gap: 16px;
         margin: 8px 0 14px 0;
       }
       .seg-card {
-        background: #121722;
+        background: linear-gradient(160deg, #141b2a, #0f1420);
         border: 1px solid #263145;
-        border-radius: 12px;
+        border-radius: 16px;
+        box-shadow: 0 8px 24px rgba(0,0,0,.35);
         padding: 18px 20px;
         display: flex;
         flex-direction: column;
@@ -1359,7 +1428,7 @@ st.markdown(
       }
       .seg-meta {
         display: grid;
-        grid-template-columns: repeat(3, 1fr);
+        grid-template-columns: repeat(4, 1fr);
         gap: 8px;
         padding-top: 8px;
         border-top: 1px solid #1f2937;
@@ -1585,13 +1654,15 @@ if top_segments:
                 <div><div class="seg-meta-label">Count Rate</div><div class="seg-meta-val">{seg['count_rate']:.1%} ({seg['lift']:.1f}x)</div></div>
                 <div><div class="seg-meta-label">Dollar Rate</div><div class="seg-meta-val">{seg['dollar_rate']:.1%}</div></div>
                 <div><div class="seg-meta-label">Volume</div><div class="seg-meta-val">{seg['txn_count']:,} txns</div></div>
+                <div><div class="seg-meta-label">Fraud Cases</div><div class="seg-meta-val">{seg.get('fraud_count', 0)}</div></div>
               </div>
               <p class="seg-why">{html.escape(seg['why_it_matters'])}</p>
             </div>
             """
         )
     cards_html.append("</div>")
-    st.markdown("".join(cards_html), unsafe_allow_html=True)
+    # Strip indentation: indented HTML is treated by markdown as a code block
+    st.markdown("".join(line.strip() for line in "".join(cards_html).splitlines()), unsafe_allow_html=True)
 
     ban_cols = st.columns(len(top_segments))
     for col, seg in zip(ban_cols, top_segments):
